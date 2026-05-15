@@ -132,6 +132,9 @@ void initEscs() {
 void setup() {
     initEscs();
 
+    // Debug serial (matches project convention: 57600 baud)
+    Serial.begin(57600);
+
     // Start I2C communication
     Wire.begin();
     TWBR = 12; // Set the I2C clock speed to 400kHz.
@@ -158,8 +161,21 @@ void setup() {
     // Initialize loop_timer
     loop_timer = micros();
 
+    // Probe the MPU once so a missing/miswired sensor is reported up front.
+    Serial.println(isMpuConnected() ? F("MPU FOUND") : F("MPU not found"));
+
     // Turn LED off now setup is done
     digitalWrite(13, LOW);
+}
+
+/**
+ * Probe the MPU-6050 by addressing it and checking for an I2C ACK.
+ * A bare Wire.endTransmission() with no preceding beginTransmission()
+ * does NOT probe the bus — it just returns leftover state.
+ */
+bool isMpuConnected() {
+    Wire.beginTransmission(MPU_ADDRESS);
+    return Wire.endTransmission() == 0;
 }
 
 /**
@@ -187,6 +203,61 @@ void loop() {
 
     // 6. Apply motors speed
     applyMotorSpeed();
+
+    // Throttled MPU connection check (~10 Hz). Printing every 250 Hz
+    // iteration overflows the 64-byte UART buffer and stalls the loop.
+    static uint8_t conn_counter = 0;
+    if (++conn_counter >= 25) {
+        conn_counter = 0;
+        Serial.println(isMpuConnected() ? F("FOUND") : F("not found"));
+    }
+
+    // Debug telemetry (throttled, see printDebug() comments)
+    printDebug();
+}
+
+/**
+ * Print attitude angles and angular rates over Serial for testing.
+ *
+ * Loop timing is sacred (250 Hz, ~2 ms budget outside applyMotorSpeed),
+ * so we only print one short line every PRINT_EVERY iterations. At
+ * 57600 baud the AVR's 64-byte hardware TX buffer is large enough to
+ * absorb the line without Serial.print() blocking — bytes drain in the
+ * background during the rest of the loop.
+ *
+ * Output is one tab-separated line:
+ *   roll_angle  pitch_angle  yaw_rate  |  roll_rate  pitch_rate  yaw_rate
+ * All values are in degrees / degrees-per-second.
+ *
+ * To watch live: Tools → Serial Monitor (or Plotter) at 57600 baud.
+ * Disable by commenting out the printDebug() call in loop() — none of
+ * the flight logic depends on it.
+ */
+void printDebug() {
+    static const uint8_t PRINT_EVERY = 25;  // ~10 Hz at 250 Hz loop
+    static uint8_t counter = 0;
+
+    if (++counter < PRINT_EVERY) {
+        return;
+    }
+    counter = 0;
+
+    // Angles (complementary-filtered from gyro + accel). YAW here is
+    // actually the yaw rate — see calculateAngles().
+    Serial.print(F("R:"));
+    Serial.print(measures[ROLL], 2);
+    Serial.print(F("\tP:"));
+    Serial.print(measures[PITCH], 2);
+    Serial.print(F("\tYrate:"));
+    Serial.print(measures[YAW], 2);
+
+    // Angular rates (low-pass filtered gyro readings)
+    Serial.print(F("\t|\twR:"));
+    Serial.print(angular_motions[ROLL], 2);
+    Serial.print(F("\twP:"));
+    Serial.print(angular_motions[PITCH], 2);
+    Serial.print(F("\twY:"));
+    Serial.println(angular_motions[YAW], 2);
 }
 
 /**
@@ -228,8 +299,12 @@ void readSensor() {
     Wire.endTransmission();              // End the transmission
     Wire.requestFrom(MPU_ADDRESS,14);    // Request 14 bytes from the MPU-6050
 
-    // Wait until all the bytes are received
-    while(Wire.available() < 14);
+    // Wait until all the bytes are received, with a ~2 ms timeout so a
+    // disconnected MPU doesn't lock up the 250 Hz control loop.
+    unsigned long t0 = micros();
+    while (Wire.available() < 14) {
+        if (micros() - t0 > 2000) return;
+    }
 
     acc_raw[X]  = Wire.read() << 8 | Wire.read(); // Add the low and high byte to the acc_raw[X] variable
     acc_raw[Y]  = Wire.read() << 8 | Wire.read(); // Add the low and high byte to the acc_raw[Y] variable
